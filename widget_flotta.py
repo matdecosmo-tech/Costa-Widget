@@ -1,10 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Aggiornamento widget (tabella PNG + ultime 2 webcam JPEG) per le navi Costa Crociere su GitHub.
-Non genera report PDF.
-"""
-
 from __future__ import annotations
 
 import argparse
