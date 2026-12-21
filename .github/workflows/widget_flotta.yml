@@ -1,0 +1,112 @@
+name: Aggiorna Widget Flotta Costa
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+    inputs:
+      ship:
+        description: "Nave (all, deliziosa, pacifica, smeralda, diadema, toscana, serena, favolosa, fascinosa)"
+        required: false
+        default: "all"
+
+jobs:
+  aggiorna-widget:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Installa dipendenze
+        run: |
+          sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
+          pip install --upgrade pip
+          pip install requests beautifulsoup4 Pillow google-api-python-client google-auth
+
+      - name: Esegui aggiornamento widget
+        env:
+          TZ: Europe/Rome
+          SHIP_ARG: ${{ github.event.inputs.ship || 'all' }}
+        run: python widget_flotta.py --ship "$SHIP_ARG"
+
+      - name: Aggiorna file widget su Google Drive
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_WIDGET_IDS_JSON: ${{ secrets.GDRIVE_WIDGET_IDS_JSON }}
+          DRIVE_ID_TABLE: ${{ secrets.DRIVE_ID_TABLE }}
+          DRIVE_ID_WEBCAM_1: ${{ secrets.DRIVE_ID_WEBCAM_1 }}
+          DRIVE_ID_WEBCAM_2: ${{ secrets.DRIVE_ID_WEBCAM_2 }}
+          SHIP_ARG: ${{ github.event.inputs.ship || 'all' }}
+        run: |
+          python - <<'EOF'
+          import json
+          import os
+          from pathlib import Path
+          from google.oauth2 import service_account
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaFileUpload
+
+          SHIP_CODES = {
+              "deliziosa": "de",
+              "pacifica": "pa",
+              "smeralda": "me",
+              "diadema": "di",
+              "toscana": "to",
+              "serena": "se",
+              "favolosa": "fa",
+              "fascinosa": "fs",
+          }
+
+          sa_info = json.loads(os.environ["GDRIVE_SERVICE_ACCOUNT_JSON"])
+          raw_map = os.environ.get("GDRIVE_WIDGET_IDS_JSON", "").strip()
+          widget_map = json.loads(raw_map) if raw_map else {}
+
+          deliz = widget_map.setdefault("deliziosa", {})
+          if not deliz.get("table") and os.environ.get("DRIVE_ID_TABLE"):
+              deliz["table"] = os.environ["DRIVE_ID_TABLE"]
+          if not deliz.get("webcam_1") and os.environ.get("DRIVE_ID_WEBCAM_1"):
+              deliz["webcam_1"] = os.environ["DRIVE_ID_WEBCAM_1"]
+          if not deliz.get("webcam_2") and os.environ.get("DRIVE_ID_WEBCAM_2"):
+              deliz["webcam_2"] = os.environ["DRIVE_ID_WEBCAM_2"]
+
+          creds = service_account.Credentials.from_service_account_info(
+              sa_info,
+              scopes=["https://www.googleapis.com/auth/drive"],
+          )
+          service = build("drive", "v3", credentials=creds)
+
+          ship_arg = os.environ.get("SHIP_ARG", "all").strip().lower()
+          ships_to_sync = list(SHIP_CODES.keys()) if ship_arg == "all" else [ship_arg]
+
+          for ship_key in ships_to_sync:
+              code = SHIP_CODES.get(ship_key)
+              if not code:
+                  print(f"Salto nave sconosciuta: {ship_key}")
+                  continue
+
+              ids = widget_map.get(ship_key) or {}
+              widget_dir = Path(f"archivio_costa_{ship_key}/widget")
+              targets = [
+                  (f"latest_table_{code}.png", ids.get("table", ""), "image/png"),
+                  (f"latest_webcam_{code}_1.jpg", ids.get("webcam_1", ""), "image/jpeg"),
+                  (f"latest_webcam_{code}_2.jpg", ids.get("webcam_2", ""), "image/jpeg"),
+              ]
+
+              for filename, file_id, mime in targets:
+                  path = widget_dir / filename
+                  if not path.exists() or not file_id:
+                      print(f"[{ship_key}] Salto {filename} (file mancante o ID non impostato)")
+                      continue
+                  media = MediaFileUpload(str(path), mimetype=mime, resumable=True)
+                  service.files().update(
+                      fileId=file_id,
+                      media_body=media,
+                      supportsAllDrives=True,
+                  ).execute()
+                  print(f"[{ship_key}] Aggiornato su Drive: {filename} -> {file_id}")
+          EOF
