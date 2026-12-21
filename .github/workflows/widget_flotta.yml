@@ -4,11 +4,6 @@ on:
   schedule:
     - cron: "7,37 * * * *"
   workflow_dispatch:
-    inputs:
-      ship:
-        description: "Nave (all, deliziosa, pacifica, smeralda, diadema, toscana, serena, favolosa, fascinosa)"
-        required: false
-        default: "all"
 
 jobs:
   aggiorna-widget:
@@ -31,8 +26,7 @@ jobs:
       - name: Esegui aggiornamento widget
         env:
           TZ: Europe/Rome
-          SHIP_ARG: ${{ github.event.inputs.ship || 'all' }}
-        run: python widget_flotta.py --ship "$SHIP_ARG"
+        run: python widget_flotta.py --ship all
 
       - name: Aggiorna file widget su Google Drive
         env:
@@ -41,7 +35,6 @@ jobs:
           DRIVE_ID_TABLE: ${{ secrets.DRIVE_ID_TABLE }}
           DRIVE_ID_WEBCAM_1: ${{ secrets.DRIVE_ID_WEBCAM_1 }}
           DRIVE_ID_WEBCAM_2: ${{ secrets.DRIVE_ID_WEBCAM_2 }}
-          SHIP_ARG: ${{ github.event.inputs.ship || 'all' }}
         run: |
           python - <<'EOF'
           import json
@@ -80,15 +73,7 @@ jobs:
           )
           service = build("drive", "v3", credentials=creds)
 
-          ship_arg = os.environ.get("SHIP_ARG", "all").strip().lower()
-          ships_to_sync = list(SHIP_CODES.keys()) if ship_arg == "all" else [ship_arg]
-
-          for ship_key in ships_to_sync:
-              code = SHIP_CODES.get(ship_key)
-              if not code:
-                  print(f"Salto nave sconosciuta: {ship_key}")
-                  continue
-
+          for ship_key, code in SHIP_CODES.items():
               ids = widget_map.get(ship_key) or {}
               widget_dir = Path(f"archivio_costa_{ship_key}/widget")
               targets = [
