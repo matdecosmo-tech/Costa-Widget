@@ -1,4 +1,4 @@
-name: Aggiorna Widget Flotta Costa Crociere
+name: Aggiorna Widget Flotta Costa
 
 on:
   schedule:
@@ -19,8 +19,7 @@ jobs:
 
       - name: Installa dipendenze
         run: |
-          sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
-          pip install --upgrade pip
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-dejavu-core
           pip install requests beautifulsoup4 Pillow google-api-python-client google-auth
 
       - name: Esegui aggiornamento widget
@@ -32,9 +31,6 @@ jobs:
         env:
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           GDRIVE_WIDGET_IDS_JSON: ${{ secrets.GDRIVE_WIDGET_IDS_JSON }}
-          DRIVE_ID_TABLE: ${{ secrets.DRIVE_ID_TABLE }}
-          DRIVE_ID_WEBCAM_1: ${{ secrets.DRIVE_ID_WEBCAM_1 }}
-          DRIVE_ID_WEBCAM_2: ${{ secrets.DRIVE_ID_WEBCAM_2 }}
         run: |
           python - <<'EOF'
           import json
@@ -59,14 +55,6 @@ jobs:
           raw_map = os.environ.get("GDRIVE_WIDGET_IDS_JSON", "").strip()
           widget_map = json.loads(raw_map) if raw_map else {}
 
-          deliz = widget_map.setdefault("deliziosa", {})
-          if not deliz.get("table") and os.environ.get("DRIVE_ID_TABLE"):
-              deliz["table"] = os.environ["DRIVE_ID_TABLE"]
-          if not deliz.get("webcam_1") and os.environ.get("DRIVE_ID_WEBCAM_1"):
-              deliz["webcam_1"] = os.environ["DRIVE_ID_WEBCAM_1"]
-          if not deliz.get("webcam_2") and os.environ.get("DRIVE_ID_WEBCAM_2"):
-              deliz["webcam_2"] = os.environ["DRIVE_ID_WEBCAM_2"]
-
           creds = service_account.Credentials.from_service_account_info(
               sa_info,
               scopes=["https://www.googleapis.com/auth/drive"],
@@ -74,18 +62,25 @@ jobs:
           service = build("drive", "v3", credentials=creds)
 
           for ship_key, code in SHIP_CODES.items():
-              ids = widget_map.get(ship_key) or {}
+              ids = widget_map.get(ship_key)
+              if not isinstance(ids, dict):
+                  print(f"[{ship_key}] Salto: nessuna configurazione ID in GDRIVE_WIDGET_IDS_JSON")
+                  continue
+
               widget_dir = Path(f"archivio_costa_{ship_key}/widget")
               targets = [
-                  (f"latest_table_{code}.png", ids.get("table", ""), "image/png"),
-                  (f"latest_webcam_{code}_1.jpg", ids.get("webcam_1", ""), "image/jpeg"),
-                  (f"latest_webcam_{code}_2.jpg", ids.get("webcam_2", ""), "image/jpeg"),
+                  (f"latest_table_{code}.png", (ids.get("table") or "").strip(), "image/png"),
+                  (f"latest_webcam_{code}_1.jpg", (ids.get("webcam_1") or "").strip(), "image/jpeg"),
+                  (f"latest_webcam_{code}_2.jpg", (ids.get("webcam_2") or "").strip(), "image/jpeg"),
               ]
 
               for filename, file_id, mime in targets:
+                  if not file_id:
+                      print(f"[{ship_key}] Salto {filename} (ID non impostato)")
+                      continue
                   path = widget_dir / filename
-                  if not path.exists() or not file_id:
-                      print(f"[{ship_key}] Salto {filename} (file mancante o ID non impostato)")
+                  if not path.exists():
+                      print(f"[{ship_key}] Salto {filename} (file mancante)")
                       continue
                   media = MediaFileUpload(str(path), mimetype=mime, resumable=True)
                   service.files().update(
