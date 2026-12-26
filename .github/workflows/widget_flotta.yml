@@ -5,6 +5,10 @@ on:
     - cron: "7,37 * * * *"
   workflow_dispatch:
 
+concurrency:
+  group: aggiorna-widget-flotta-costa
+  cancel-in-progress: false
+
 jobs:
   aggiorna-widget:
     runs-on: ubuntu-latest
@@ -16,6 +20,7 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Installa dipendenze
         run: |
@@ -33,6 +38,7 @@ jobs:
           GDRIVE_WIDGET_IDS_JSON: ${{ secrets.GDRIVE_WIDGET_IDS_JSON }}
         run: |
           python - <<'EOF'
+          from concurrent.futures import ThreadPoolExecutor, as_completed
           import json
           import os
           from pathlib import Path
@@ -55,12 +61,12 @@ jobs:
           raw_map = os.environ.get("GDRIVE_WIDGET_IDS_JSON", "").strip()
           widget_map = json.loads(raw_map) if raw_map else {}
 
-          creds = service_account.Credentials.from_service_account_info(
+          base_creds = service_account.Credentials.from_service_account_info(
               sa_info,
               scopes=["https://www.googleapis.com/auth/drive"],
           )
-          service = build("drive", "v3", credentials=creds)
 
+          tasks = []
           for ship_key, code in SHIP_CODES.items():
               ids = widget_map.get(ship_key)
               if not isinstance(ids, dict):
@@ -82,11 +88,25 @@ jobs:
                   if not path.exists():
                       print(f"[{ship_key}] Salto {filename} (file mancante)")
                       continue
-                  media = MediaFileUpload(str(path), mimetype=mime, resumable=True)
+                  tasks.append((ship_key, filename, file_id, mime, str(path)))
+
+          def upload_one(task):
+              ship_key, filename, file_id, mime, file_path = task
+              service = build("drive", "v3", credentials=base_creds, cache_discovery=False)
+              try:
+                  media = MediaFileUpload(file_path, mimetype=mime, resumable=False)
                   service.files().update(
                       fileId=file_id,
                       media_body=media,
                       supportsAllDrives=True,
                   ).execute()
-                  print(f"[{ship_key}] Aggiornato su Drive: {filename} -> {file_id}")
+                  return f"[{ship_key}] Aggiornato su Drive: {filename} -> {file_id}"
+              finally:
+                  service.close()
+
+          if tasks:
+              with ThreadPoolExecutor(max_workers=6) as pool:
+                  futures = [pool.submit(upload_one, t) for t in tasks]
+                  for fut in as_completed(futures):
+                      print(fut.result())
           EOF
