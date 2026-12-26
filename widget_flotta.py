@@ -5,6 +5,7 @@ import hashlib
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -13,8 +14,13 @@ from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup
 from PIL import Image as PILImage, ImageDraw, ImageFont
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
-REQUEST_TIMEOUT = 25
+REQUEST_TIMEOUT = 15
+MAX_WORKERS = 4
+ROME_TZ = ZoneInfo("Europe/Rome")
+UTC_TZ = ZoneInfo("UTC")
 
 FIELDS = [
     "Current Status", "Current Port", "Destination Port",
@@ -28,6 +34,53 @@ HEADERS = {
     "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7",
     "Cache-Control": "no-cache, no-store, must-revalidate",
     "Pragma": "no-cache",
+}
+
+RE_TIME_LT = re.compile(r"\s*\(LT\)\s*[A-Za-z]?$")
+RE_TIME_L = re.compile(r"\s+[L]$")
+RE_SPEED_NUM = re.compile(r"([0-9\.]+)")
+RE_WIND_KMH = re.compile(r"Km/h", re.IGNORECASE)
+RE_DATE_STR = re.compile(r"([0-9]{1,2}/[0-9]{1,2}/[0-9]{4}\s+[0-9]{1,2}:[0-9]{2}:[0-9]{2})")
+RE_ALL_DATES = re.compile(r"[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}\s+[0-9]{1,2}:[0-9]{2}:[0-9]{2}")
+RE_IN_PORT = re.compile(r"\b(in\s+port|at\s+port|in\s+porto)\b", re.IGNORECASE)
+RE_WIDGET_CLEAN = re.compile(r"[\x00-\x1f\x7f-\x9f■□\u25a0\u25a1]")
+
+FIELD_PATTERNS: dict[str, re.Pattern[str]] = {
+    "Current Status": re.compile(
+        r"(?:Current Status|Status)[:\s]+([A-Za-z\s]+?)(?=\s*Current Port|\s*Destination Port|\s*Departure time|\s*Port|$)",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    "Current Port": re.compile(
+        r"(?:Current Port|Port of|Port)[:\s]+([A-Za-z\s\(\)\-\.]+?)(?=\s*Destination Port|\s*Departure time|\s*Arrival time|\s*Latitude|\s*Status|$)",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    "Destination Port": re.compile(
+        r"(?:Destination Port|Destination)[:\s]+([A-Za-z\s\(\)\-\.]+?)(?=\s*Arrival time|\s*Departure time|\s*Latitude|$)",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    "Departure time": re.compile(
+        r"Departure time[:\s]+([0-9/\-\.\:\s\(LT\)\w]+?)(?=\s*Latitude|\s*Destination Port|\s*Arrival time|$)",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    "Arrival time": re.compile(
+        r"Arrival time[:\s]+([0-9/\-\.\:\s\(LT\)\w]+?)(?=\s*Latitude|\s*Longitude|\s*Speed|$)",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    "Latitude": re.compile(
+        r"Latitude[:\s]+([0-9°\'\"\sNSEW\.\\\+\-\{\}\w\^\(\)]+?)(?=\s*Longitude|\s*Speed|$)",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    "Longitude": re.compile(
+        r"Longitude[:\s]+([0-9°\'\"\sEWD\.\\\+\-\{\}\w\^\(\)]+?)(?=\s*Speed|\s*Compass|$)",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    "Speed": re.compile(r"Speed[:\s]+([0-9\.]+\s*Knots)", re.IGNORECASE | re.DOTALL),
+    "Compass": re.compile(r"Compass[:\s]+([0-9\.,]+(?:º|°|\s*N|\s*S|\s*E|\s*W)?)", re.IGNORECASE | re.DOTALL),
+    "Wind direction": re.compile(r"Wind direction[:\s]+([0-9\.,]+(?:º|°|\s*N|\s*S|\s*E|\s*W)?)", re.IGNORECASE | re.DOTALL),
+    "Temperature": re.compile(r"Temperature[:\s]+([0-9\.,\-]+(?:ºC|°C|°|C)?)", re.IGNORECASE | re.DOTALL),
+    "Humidity": re.compile(r"Humidity[:\s]+([0-9\.]+\%)", re.IGNORECASE | re.DOTALL),
+    "Pressure": re.compile(r"Pressure[:\s]+([0-9\.]+\s*hPa)", re.IGNORECASE | re.DOTALL),
+    "Wind speed": re.compile(r"Wind speed[:\s]+([0-9\.]+\s*Km/h)", re.IGNORECASE | re.DOTALL),
 }
 
 
@@ -92,7 +145,7 @@ def resolve_ship(ship_arg: str) -> ShipConfig:
 
 def is_in_port_status(status_str: str) -> bool:
     low = (status_str or "").strip().lower()
-    return low == "port" or bool(re.search(r"\b(in\s+port|at\s+port|in\s+porto)\b", low))
+    return low == "port" or bool(RE_IN_PORT.search(low))
 
 
 def normalize_ship_fields(values: dict[str, str]) -> dict[str, str]:
@@ -105,15 +158,15 @@ def normalize_ship_fields(values: dict[str, str]) -> dict[str, str]:
 def clean_time_field(val: str) -> str:
     if not val or val == "N/D":
         return "N/D"
-    val = re.sub(r"\s*\(LT\)\s*[A-Za-z]?$", " (LT)", val)
-    val = re.sub(r"\s+[L]$", "", val)
+    val = RE_TIME_LT.sub(" (LT)", val)
+    val = RE_TIME_L.sub("", val)
     return val.strip()
 
 
 def clean_speed_field(val: str) -> str:
     if not val or val == "N/D":
         return "N/D"
-    match = re.search(r"([0-9\.]+)", val)
+    match = RE_SPEED_NUM.search(val)
     if match:
         try:
             knots = float(match.group(1))
@@ -127,16 +180,15 @@ def clean_speed_field(val: str) -> str:
 def clean_wind_speed_field(val: str) -> str:
     if not val or val == "N/D":
         return "N/D"
-    return re.sub(r"Km/h", "km/h", val, flags=re.IGNORECASE)
+    return RE_WIND_KMH.sub("km/h", val)
 
 
 def convert_gmt_to_rome(date_str: str) -> str:
-    match = re.search(r"([0-9]{1,2}/[0-9]{1,2}/[0-9]{4}\s+[0-9]{1,2}:[0-9]{2}:[0-9]{2})", date_str)
+    match = RE_DATE_STR.search(date_str)
     if not match:
         return date_str
-    dt_utc = datetime.strptime(match.group(1), "%d/%m/%Y %H:%M:%S").replace(tzinfo=ZoneInfo("UTC"))
-    rome_dt = dt_utc.astimezone(ZoneInfo("Europe/Rome"))
-    return rome_dt.strftime("%d/%m/%Y %H:%M:%S")
+    dt_utc = datetime.strptime(match.group(1), "%d/%m/%Y %H:%M:%S").replace(tzinfo=UTC_TZ)
+    return dt_utc.astimezone(ROME_TZ).strftime("%d/%m/%Y %H:%M:%S")
 
 
 def extract_field_robust(text: str, field_name: str) -> str:
@@ -144,9 +196,9 @@ def extract_field_robust(text: str, field_name: str) -> str:
         return "N/D"
 
     if field_name == "Last Update":
-        matches = re.findall(r"([0-9]{1,2}/[0-9]{1,2}/[0-9]{4}\s+[0-9]{1,2}:[0-9]{2}:[0-9]{2})", text)
+        matches = RE_ALL_DATES.findall(text)
         if matches:
-            valid_dates = []
+            valid_dates: list[tuple[datetime, str]] = []
             for m in matches:
                 try:
                     dt = datetime.strptime(m, "%d/%m/%Y %H:%M:%S")
@@ -158,30 +210,14 @@ def extract_field_robust(text: str, field_name: str) -> str:
                 return convert_gmt_to_rome(valid_dates[0][1])
         return "N/D"
 
-    patterns = {
-        "Current Status": r"(?:Current Status|Status)[:\s]+([A-Za-z\s]+?)(?=\s*Current Port|\s*Destination Port|\s*Departure time|\s*Port|$)",
-        "Current Port": r"(?:Current Port|Port of|Port)[:\s]+([A-Za-z\s\(\)\-\.]+?)(?=\s*Destination Port|\s*Departure time|\s*Arrival time|\s*Latitude|\s*Status|$)",
-        "Destination Port": r"(?:Destination Port|Destination)[:\s]+([A-Za-z\s\(\)\-\.]+?)(?=\s*Arrival time|\s*Departure time|\s*Latitude|$)",
-        "Departure time": r"Departure time[:\s]+([0-9/\-\.\:\s\(LT\)\w]+?)(?=\s*Latitude|\s*Destination Port|\s*Arrival time|$)",
-        "Arrival time": r"Arrival time[:\s]+([0-9/\-\.\:\s\(LT\)\w]+?)(?=\s*Latitude|\s*Longitude|\s*Speed|$)",
-        "Latitude": r"Latitude[:\s]+([0-9°\'\"\sNSEW\.\\\+\-\{\}\w\^\(\)]+?)(?=\s*Longitude|\s*Speed|$)",
-        "Longitude": r"Longitude[:\s]+([0-9°\'\"\sEWD\.\\\+\-\{\}\w\^\(\)]+?)(?=\s*Speed|\s*Compass|$)",
-        "Speed": r"Speed[:\s]+([0-9\.]+\s*Knots)",
-        "Compass": r"Compass[:\s]+([0-9\.,]+(?:º|°|\s*N|\s*S|\s*E|\s*W)?)",
-        "Wind direction": r"Wind direction[:\s]+([0-9\.,]+(?:º|°|\s*N|\s*S|\s*E|\s*W)?)",
-        "Temperature": r"Temperature[:\s]+([0-9\.,\-]+(?:ºC|°C|°|C)?)",
-        "Humidity": r"Humidity[:\s]+([0-9\.]+\%)",
-        "Pressure": r"Pressure[:\s]+([0-9\.]+\s*hPa)",
-        "Wind speed": r"Wind speed[:\s]+([0-9\.]+\s*Km/h)",
-    }
-
-    if field_name in patterns:
-        m = re.search(patterns[field_name], text, re.IGNORECASE | re.DOTALL)
+    pattern = FIELD_PATTERNS.get(field_name)
+    if pattern:
+        m = pattern.search(text)
         if m:
             val = " ".join(m.group(1).split())
             if field_name == "Current Status" and val.lower() == "in":
                 return "In port"
-            if field_name in ["Departure time", "Arrival time"]:
+            if field_name in ("Departure time", "Arrival time"):
                 return clean_time_field(val)
             if field_name == "Speed":
                 return clean_speed_field(val)
@@ -199,6 +235,15 @@ def now_local() -> datetime:
 def make_session() -> requests.Session:
     session = requests.Session()
     session.headers.update(HEADERS)
+    retry = Retry(
+        total=2,
+        backoff_factor=0.4,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=("GET",),
+    )
+    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
     return session
 
 
@@ -222,7 +267,7 @@ def extract_ship_info(session: requests.Session, ship_cfg: ShipConfig, ts: datet
     values = {field: "N/D" for field in FIELDS}
     resp = fetch(session, ship_cfg.ship_info_url)
     if resp.error or not resp.text.strip():
-        values["Last Update"] = ts.astimezone(ZoneInfo("Europe/Rome")).strftime("%d/%m/%Y %H:%M:%S")
+        values["Last Update"] = ts.astimezone(ROME_TZ).strftime("%d/%m/%Y %H:%M:%S")
         return values
 
     soup = BeautifulSoup(resp.text, "html.parser")
@@ -236,7 +281,7 @@ def extract_ship_info(session: requests.Session, ship_cfg: ShipConfig, ts: datet
     values = normalize_ship_fields(values)
 
     if values["Last Update"] == "N/D":
-        values["Last Update"] = ts.astimezone(ZoneInfo("Europe/Rome")).strftime("%d/%m/%Y %H:%M:%S")
+        values["Last Update"] = ts.astimezone(ROME_TZ).strftime("%d/%m/%Y %H:%M:%S")
 
     return values
 
@@ -282,7 +327,7 @@ def download_widget_webcams(session: requests.Session, base_dir: Path, ship_cfg:
 def _clean_widget_text(val: str) -> str:
     if not val:
         return ""
-    cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f■□\u25a0\u25a1]", "", val)
+    cleaned = RE_WIDGET_CLEAN.sub("", val)
     return cleaned.replace("$", "").replace("\\", "").strip()
 
 
@@ -384,14 +429,13 @@ def update_widget_table(base_dir: Path, ship_cfg: ShipConfig, ship: dict[str, st
         y += row_h
 
     draw.rectangle([0, 0, total_w - 1, total_h - 1], outline=grid_color, width=1)
-    img.save(target, "PNG")
+    img.save(target, "PNG", optimize=True)
     return target
 
 
-def run_widget_for_ship(ship_cfg: ShipConfig, output_root: Path) -> None:
+def run_widget_for_ship(ship_cfg: ShipConfig, output_root: Path, session: requests.Session) -> None:
     ts = now_local()
     base_dir = output_root / ship_cfg.archive_dir
-    session = make_session()
     logging.info("Aggiornamento widget %s (%s)", ship_cfg.name, ship_cfg.code)
 
     ship_info = extract_ship_info(session, ship_cfg, ts)
@@ -419,11 +463,25 @@ def main() -> None:
     else:
         targets = [resolve_ship(args.ship)]
 
-    for ship_cfg in targets:
-        try:
-            run_widget_for_ship(ship_cfg, output_root)
-        except Exception:
-            logging.exception("[%s] Errore durante l'aggiornamento widget", ship_cfg.key)
+    session = make_session()
+    try:
+        if len(targets) > 1:
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                futures = {executor.submit(run_widget_for_ship, cfg, output_root, session): cfg for cfg in targets}
+                for future in as_completed(futures):
+                    cfg = futures[future]
+                    try:
+                        future.result()
+                    except Exception:
+                        logging.exception("[%s] Errore durante l'aggiornamento widget", cfg.key)
+        else:
+            for ship_cfg in targets:
+                try:
+                    run_widget_for_ship(ship_cfg, output_root, session)
+                except Exception:
+                    logging.exception("[%s] Errore durante l'aggiornamento widget", ship_cfg.key)
+    finally:
+        session.close()
 
 
 if __name__ == "__main__":
